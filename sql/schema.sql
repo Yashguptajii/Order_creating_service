@@ -73,7 +73,7 @@ CREATE TABLE restaurants (
     lng DOUBLE PRECISION NOT NULL
         CHECK (lng BETWEEN -180 AND 180),
 
-    zone_id TEXT NOT NULL
+    zone_id UUID NOT NULL
         REFERENCES zones(id),
 
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -218,7 +218,7 @@ CREATE TABLE orders (
         CHECK (route_sequence IN (1, 2)),
 
     -- Surge information.
-    zone_id TEXT NOT NULL
+    zone_id UUID NOT NULL
         REFERENCES zones(id),
 
     surge_multiplier NUMERIC(4, 2) NOT NULL DEFAULT 1.00
@@ -396,7 +396,7 @@ ON order_events(order_id, created_at ASC, id ASC);
 CREATE TABLE surge_events (
     id BIGSERIAL PRIMARY KEY,
 
-    zone_id TEXT NOT NULL
+    zone_id UUID NOT NULL
         REFERENCES zones(id),
 
     demand_count INT NOT NULL
