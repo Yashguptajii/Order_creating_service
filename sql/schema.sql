@@ -338,6 +338,11 @@ WHERE status = 'PENDING';
 CREATE INDEX idx_offers_order
 ON dispatch_offers(order_id);
 
+-- At most one live offer per order, even with several workers dispatching in parallel.
+CREATE UNIQUE INDEX IF NOT EXISTS uq_one_pending_offer_per_order
+ON dispatch_offers(order_id)
+WHERE status = 'PENDING';
+
 -- 8. PAYMENT EVENTS
 
 CREATE TABLE payment_events (
@@ -591,4 +596,4 @@ ON orders(batch_id)
 WHERE batch_id IS NOT NULL;
 
 CREATE UNIQUE INDEX IF NOT EXISTS users_email_lower_unique
-ON users (LOWER(email));
+ON users (LOWER(email));
