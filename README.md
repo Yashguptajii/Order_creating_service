@@ -1,6 +1,6 @@
 # Tomato — Real-Time Food Delivery Backend
 
-High-concurrency food delivery backend designed for city-scale operations (100,000+ orders/day). Handles idempotent order lifecycle management, asynchronous BullMQ rider dispatch with zero double assignments, high-frequency Redis GEO rider tracking, signed payment webhooks, real-time WebSocket & SSE delivery tracking with live ETA, grounded AI order support, and Redis sliding-window rate limiting.
+Food delivery backend for one city (design target: 50,000 orders/day, not yet load-tested at that volume). Handles idempotent order lifecycle management, asynchronous BullMQ rider dispatch with no double assignment, order batching, surge-aware assignment, high-frequency Redis GEO rider tracking, signed payment webhooks, real-time WebSocket & SSE delivery tracking with live ETA, grounded AI order support, and Redis sliding-window rate limiting.
 
 ## Tech Stack
 
@@ -24,7 +24,7 @@ flowchart TB
 
     RT["Realtime Gateway (src/realtime/)<br/>• WebSocket (/ws/orders/:id/track)<br/>• SSE (GET /api/orders/:id/track)<br/>• Live coordinates, status & ETA (M5)"]
 
-    Worker["BullMQ Dispatch Worker (src/worker/)<br/>• Finds nearest free online rider<br/>• Creates 30s offers & re-dispatches on timeout (M4)"]
+    Worker["BullMQ Dispatch Worker (src/worker/)<br/>• Nearest free rider, batching, surge priority<br/>• 30s offers, timeout re-dispatch, recovery sweep (M4)"]
 
     PG[("PostgreSQL 16<br/>• Source of truth for orders, users, offers, payments<br/>• State-machine triggers & FOR UPDATE row locks<br/>• Partial unique index & capacity constraints")]
 
@@ -52,7 +52,8 @@ flowchart TB
 ├── index.js                         # HTTP server, WebSocket gateway & worker bootstrap
 ├── openapi.json                     # OpenAPI 3.0 spec served at /docs
 ├── sql/
-│   └── schema.sql                   # PostgreSQL tables, constraints, indexes & triggers
+│   ├── schema.sql                   # PostgreSQL tables, constraints, indexes & triggers
+│   └── 002_dispatch_guards.sql      # Upgrade script for older databases
 └── src/
     ├── app.js                       # Express app, raw-body webhook, rate limits, error handler
     ├── config/
@@ -63,7 +64,7 @@ flowchart TB
     │   ├── validate.js              # Zod validation middleware
     │   ├── rateLimit.js             # Bonus: Redis sliding-window rate limiter
     │   └── *.validator.js           # Request payload validators
-    ├── queues/
+    ├── queue/
     │   └── dispatch.queue.js        # BullMQ queue producers (dispatch-order, offer-timeout)
     ├── realtime/
     │   ├── tracking.hub.js          # Shared Redis Pub/Sub manager & order snapshots
@@ -74,6 +75,7 @@ flowchart TB
     │   ├── payment.route.js         # /api/payments/webhook (raw body)
     │   ├── rider.route.js           # /api/riders/* (location, offers, accept)
     │   ├── support.route.js         # /api/support/ask
+    │   ├── ops.route.js             # /api/ops/* (admin: delays, surge)
     │   └── eval.route.js            # /api/eval/actors (env-flagged)
     ├── services/
     │   ├── auth.service.js
@@ -82,15 +84,20 @@ flowchart TB
     │   ├── location.service.js
     │   ├── dispatch.service.js
     │   ├── support.service.js
+    │   ├── surge.service.js         # Demand/supply multiplier per zone
+    │   ├── tracking.service.js      # Live location, batch-aware ETA
     │   └── eval.service.js
     ├── worker/
     │   └── dispatch.worker.js       # BullMQ worker for async dispatch & 30s timeouts
     ├── utils/
-    │   ├── AppError.js              # Consistent operational error class
+    │   ├── Apperror.js              # Consistent operational error class
     │   ├── Asynchandler.js          # Express async error wrapper
+    │   ├── batching.js              # Which two orders can share a route
     │   ├── geo.js                   # Haversine distance & road-adjusted ETA math
     │   └── zone.js                  # Spatial grid zone upsert helper
     ├── scripts/
+    │   ├── init-db.js               # Creates/upgrades the schema on start
+    │   ├── create-admin.js          # Creates an admin user
     │   └── simulate.js              # G2: 100 moving riders + 200/300 orders load simulator
     └── test/
         ├── dispatch.race.test.js    # G1: Concurrency, capacity & timeout race tests
@@ -102,7 +109,7 @@ flowchart TB
 ## Core Modules & Engineering Design
 
 ### M1: Authentication, Roles & Consistent Errors
-- Supports `customer`, `restaurant`, `rider`, and `admin` roles using signed JWTs (`issuer`, `audience`, `sub`, `role`).
+- Supports `customer`, `restaurant`, `rider`, and `admin` roles using signed JWTs (`issuer`, `audience`, `sub`, `role`). Admins cannot self-register: `ADMIN_EMAIL=... ADMIN_PASSWORD=... npm run admin:create`.
 - Uses a **Redis auth cache** (`user:auth:{userId}`, 5-minute TTL) so high-frequency 5-second rider pings do not query PostgreSQL while still supporting immediate cache invalidation on role changes or revocation.
 - All validation, domain, and PostgreSQL errors (`23505`, `23503`, `22P02`, `23514`, `P0001`) map to one consistent JSON shape:
   ```json
@@ -111,6 +118,8 @@ flowchart TB
 
 ### M2: Order State Machine & Idempotency
 - **Idempotency:** `POST /api/orders` requires an `Idempotency-Key` header and stores a SHA-256 `request_hash` with `UNIQUE (customer_id, idempotency_key)`. Exact retries return `200` with the original order; reusing a key with a different payload returns `409 IDEMPOTENCY_CONFLICT`.
+- **Repeats:** sending the current status again returns `409 INVALID_STATE` with no side effects, except `ACCEPTED`, which returns `200` because the payment webhook may already have accepted the order.
+- If every item has a `price`, `total` must match their sum (`400 TOTAL_MISMATCH`).
 - **State Machine:** Enforced both in the service layer (role/ownership checks) and inside PostgreSQL via `trg_validate_order_transition`:
   `PLACED → ACCEPTED → READY → PICKED_UP → DELIVERED` (with role-gated `CANCELLED` rules).
 - Orders cannot transition from `PLACED` to `ACCEPTED` until `payment_status = 'PAID'`.
@@ -127,17 +136,23 @@ flowchart TB
 - If the rider has active orders, live coordinates and recalculated ETA are published immediately to `track:order:{orderId}` via Redis Pub/Sub.
 
 ### M4: Concurrent-Safe Async Dispatch
-- **Dispatch Worker (`dispatch-order`):** Queries nearest online riders via Redis `GEOSEARCH` (expanding radius `5 km → 10 km → 25 km`), filters out unavailable/full/previously-offered riders in PostgreSQL, creates a `PENDING` offer with `expires_at = NOW() + 30s`, and schedules a delayed `offer-timeout` job (`30,000 ms`).
-- **Offer Acceptance (`POST /api/riders/:id/offers/:offerId/accept`):** Runs in one PostgreSQL transaction with strict lock ordering (`dispatch_offers → orders → riders`), guaranteeing zero deadlocks, zero double assignments, and zero capacity violations.
-- **Database Guards:**
-  - Partial unique index `uq_accepted_offer_per_order ON dispatch_offers(order_id) WHERE status = 'ACCEPTED'`
-  - `CHECK (active_orders_count >= 0 AND active_orders_count <= capacity)` on `riders`
+- **Dispatch Worker (`dispatch-order`):** searches online riders with Redis `GEOSEARCH` (`5 km → 10 km → 25 km`). Unanswered offers count against capacity. The nearest eligible rider gets a 30 s offer; a compatible batch rider is preferred.
+- **Next rider:** a rider who lets an offer lapse is skipped for 60 s. Fresh riders are always tried first.
+- **Recovery sweep (every 3 s, `DISPATCH_SWEEP_MS`):** expires overdue offers and retries `READY` orders without a rider, so lost jobs and rider shortages do not strand orders.
+- **Offer acceptance:** one PostgreSQL transaction, lock order `offer → order → rider`; the batch partner is locked with `SKIP LOCKED`, so it never waits.
+- **Database guards:** unique indexes allow one `ACCEPTED` and one `PENDING` offer per order; `CHECK (active_orders_count <= capacity)` on `riders`.
+
+### Bonus: Order batching
+Two orders share one rider when pickups are within 0.5 km, drop-offs within 2 km (3 km when surging), and neither is picked up yet. The offer has `offer_type = BATCH_ADDON`. Both orders get a `batch_id` and `route_sequence` (nearer drop-off first), and the second stop's ETA includes the first.
+
+### Bonus: Surge-aware assignment
+Per zone (about 5.5 km grid): demand = accepted or ready orders without a rider, supply = free online riders within 5 km. The multiplier is `1.00` while supply covers demand, then `1 + 0.25 × (demand/supply − 1)`, capped at `2.00`. When riders are scarce, waiting orders are served by `surge boost + minutes waited`. The multiplier is stored on the order and **does not change the amount charged**.
 
 ### M5: Realtime Tracking & Live ETA
 - **WebSocket:** `ws://<host>/ws/orders/:id/track?token=<jwt>` (also supports `Authorization: Bearer <jwt>` header)
 - **SSE:** `GET /api/orders/:id/track` with `Authorization: Bearer <jwt>`
 - On connect, clients immediately receive a `snapshot` event containing current `status`, `rider_id`, `lat`, `lng`, and `eta_seconds`, followed by live `status`, `assigned`, and `location` events streamed from Redis Pub/Sub.
-- **ETA Formula:** Haversine distance × `1.3` city road factor ÷ `25 km/h` average speed. Before `PICKED_UP`, includes `rider → restaurant → customer` + 2-minute pickup buffer; after `PICKED_UP`, switches to `rider → customer`.
+- **ETA Formula:** Haversine distance × `1.3` city road factor ÷ `25 km/h` average speed. Batched second stops include the first drop-off. Before `PICKED_UP`, includes `rider → restaurant → customer` + 2-minute pickup buffer; after `PICKED_UP`, switches to `rider → customer`.
 
 ### M6: Signed & Idempotent Payment Webhook
 - `POST /api/payments/webhook` is mounted with `express.raw({ type: 'application/json' })` **before** `express.json()` so HMAC verification runs on exact raw request bytes.
@@ -148,8 +163,9 @@ flowchart TB
 - `POST /api/support/ask` uses Gemini function/tool calling with two read-only, JWT-bound tools:
   - `get_order_snapshot` (real order state, rider online status, live ETA)
   - `get_order_delay_diagnostics` (dispatch offer counts, timeline durations, deterministic `delay_reason`)
+- Responses carry `answer_source` (`model` or `rules`). `GET /api/ops/delays` classifies all orders in flight (admin).
 - **Ops Delay Classifications:** `ON_TIME`, `PAYMENT_PENDING`, `RESTAURANT_PREP_DELAY`, `NO_RIDER_AVAILABLE`, `RIDER_PICKUP_DELAY`, `RIDER_OFFLINE`, `TRANSIT_DELAY`, `CANCELLED`.
-- **Guardrails:** Strict in-scope system prompt, read-only user-bound tools, low-latency config (`temperature: 0`, `thinkingBudget: 0`, 10s timeout), code-level contradiction check against real `status`, and a deterministic grounded fallback if the LLM is unavailable.
+- **Guardrails:** Strict in-scope system prompt, read-only user-bound tools, a forced tool call on the first turn, minimal thinking (`thinkingLevel` on Gemini 3+), 10 s timeout, a code check that rejects other statuses or unknown minute values, and a deterministic grounded fallback if the LLM is unavailable.
 
 ### Bonus: Redis Sliding-Window Rate Limiting
 - Implemented in `src/middleware/rateLimit.js` using Redis Sorted Sets (`ZREMRANGEBYSCORE` + `ZADD` + `ZCARD` + `EXPIRE` in one pipeline).
@@ -179,6 +195,8 @@ Interactive OpenAPI 3.0 documentation is served at **`GET /docs`**.
 | `GET` | `/api/riders/:id/offers` | `rider` (self) / `admin` | Eval hook: list unexpired `PENDING` offers |
 | `POST` | `/api/riders/:id/offers/:offerId/accept` | `rider` (self) / `admin` | Concurrency-safe atomic offer accept |
 | `POST` | `/api/support/ask` | Owner / Assigned / `admin` | Grounded AI support + ops `delay_reason` |
+| `GET` | `/api/ops/delays` | `admin` | Delay reasons for orders in flight |
+| `GET` | `/api/ops/surge` | `admin` | Demand, supply and multiplier per zone |
 
 ---
 
@@ -189,7 +207,7 @@ Interactive OpenAPI 3.0 documentation is served at **`GET /docs`**.
 2. **What happens when a rider accepts after the 30-second timeout?**
    The accept transaction checks `status = 'PENDING' AND expires_at > NOW()` under `FOR UPDATE`, immediately rejecting late accepts with `409` even before the delayed BullMQ job executes. Simultaneously, the timeout worker runs `UPDATE dispatch_offers SET status = 'EXPIRED', responded_at = NOW() WHERE id = $1 AND status = 'PENDING'`, ensuring an on-time accept and expiration can never both succeed.
 3. **How do high-frequency location writes scale?**
-   Location pings never hit PostgreSQL. Auth uses a Redis cache (`user:auth:{id}`), and each 5-second ping runs a single Redis pipeline (`GEOADD`, `HSET`, `SET EX 60`, `SMEMBERS`) with O(log N) geo updates and automatic 60-second offline expiry via Redis TTLs.
+   Location pings never hit PostgreSQL. Auth uses a Redis cache (`user:auth:{id}`), and each 5-second ping runs a single Redis pipeline (`GEOADD`, `HSET`, `SET EX 60`, `SMEMBERS`) with O(log N) geo updates and automatic 60-second offline expiry via Redis TTLs. The limit of this design is the single `riders:geo` key; beyond one city, shard it by zone.
 
 ---
 
@@ -206,7 +224,8 @@ Interactive OpenAPI 3.0 documentation is served at **`GET /docs`**.
 | `WEBHOOK_SECRET` | Yes | `whsec_aiopen_r2_test` |
 | `ENABLE_EVAL_HOOKS` | Eval | `true` |
 | `START_WORKER` | No | `true` (`false` if running a separate worker container) |
-| `GEMINI_API_KEY` | Optional | Gemini API key for M7 (falls back to grounded summary if unset) |
+| `LLM_API_KEY` | Optional | Gemini API key for M7 (falls back to grounded summary if unset) |
+| `GEMINI_MODEL` | No | `gemini-helium` |
 
 ### Run Locally
 
@@ -217,8 +236,8 @@ docker compose up -d postgres redis
 # 2. Install dependencies
 npm install
 
-# 3. Start API + WebSocket gateway + BullMQ dispatch worker
-node index.js
+# 3. Create/upgrade the schema, then start API + WebSocket gateway + dispatch worker
+npm start
 ```
 
 ---
@@ -241,15 +260,6 @@ node src/scripts/simulate.js
 ORDER_COUNT=300 node src/scripts/simulate.js
 ```
 
-### Verified Simulator Results (100 Riders, 200 Orders)
+## Deployment
 
-```text
-Elapsed time        : 36.2s
-Location pings sent : 800
-Orders created      : 200/200
-Orders marked READY : 200/200
-Orders assigned     : 200/200
-Orders delivered    : 200/200
-Double assignments  : 0
-Capacity violations : 0
-```
+Build from the `Dockerfile`; it applies the schema on start. Set `DATABASE_URL`, `REDIS_URL` (with `maxmemory-policy noeviction`), `JWT_SECRET`, `WEBHOOK_SECRET`, and `ENABLE_EVAL_HOOKS=true` only on the deployment used by automated tests.
