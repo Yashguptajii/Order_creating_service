@@ -4,19 +4,29 @@
   "description": "",
   "main": "index.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "node --test src/test/*.test.js",
+    "start": "node src/scripts/init-db.js && node index.js",
+    "db:init": "node src/scripts/init-db.js",
+    "admin:create": "node src/scripts/create-admin.js",
+    "simulate": "node src/scripts/simulate.js",
+    "test:race": "node --test src/test/dispatch.race.test.js",
+    "test:e2e": "node --test src/test/full.e2e.test.js"
   },
   "keywords": [],
   "type": "commonjs",
   "dependencies": {
     "bcryptjs": "^3.0.3",
+    "bullmq": "^6.9.2",
     "cookie-parser": "^1.4.7",
+    "cors": "^2.8.6",
     "dotenv": "^18.0.10",
     "express": "^5.3.0",
     "ioredis": "^6.2.0",
     "jsonwebtoken": "^9.0.3",
     "nodemon": "^3.1.14",
     "pg": "^8.23.1",
+    "swagger-ui-express": "^5.0.1",
+    "ws": "^8.23.4",
     "zod": "^4.6.7"
   }
 }

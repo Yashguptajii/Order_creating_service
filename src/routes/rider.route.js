@@ -5,8 +5,14 @@ const { locationPingSchema } = require('../middleware/rider.validator.js');
 const { recordRiderLocation } = require('../services/location.service.js');
 const AppError = require('../utils/Apperror.js');
 const {asyncHandler} = require('../utils/Asynchandler');
+const { getPendingOffersForRider, acceptOffer } = require('../services/dispatch.service.js');
 
 const router = express.Router();
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+router.param('id', (req, res, next, id) =>
+  next(UUID.test(id) ? undefined : new AppError(400, 'Invalid rider id', 'BAD_REQUEST'))
+);
 
 // POST /api/riders/:id/location
 router.post(
@@ -58,4 +64,4 @@ router.post(
   })
 );
 
-module.exports = router;
+module.exports = router;

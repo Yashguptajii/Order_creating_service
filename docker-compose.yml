@@ -34,34 +34,20 @@ services:
   api:
     build: .
     container_name: tomato-api
-    command: ["node", "index.js"]
     ports:
       - "${PORT:-3000}:3000"
     environment:
       NODE_ENV: ${NODE_ENV:-development}
       PORT: 3000
+      START_WORKER: "true"
       DATABASE_URL: postgres://${POSTGRES_USER:-tomato}:${POSTGRES_PASSWORD:-tomato_pass}@postgres:5432/${POSTGRES_DB:-tomato_db}
       REDIS_URL: redis://redis:6379
       JWT_SECRET: ${JWT_SECRET:-dev_jwt_secret_change_in_prod}
       WEBHOOK_SECRET: ${WEBHOOK_SECRET:-whsec_aiopen_r2_test}
       ENABLE_EVAL_HOOKS: ${ENABLE_EVAL_HOOKS:-true}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       LLM_API_KEY: ${LLM_API_KEY:-}
-    depends_on:
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-    restart: unless-stopped
-
-  worker:
-    build: .
-    container_name: tomato-worker
-    command: ["node", "src/worker.js"]
-    environment:
-      NODE_ENV: ${NODE_ENV:-development}
-      DATABASE_URL: postgres://${POSTGRES_USER:-tomato}:${POSTGRES_PASSWORD:-tomato_pass}@postgres:5432/${POSTGRES_DB:-tomato_db}
-      REDIS_URL: redis://redis:6379
-      WEBHOOK_SECRET: ${WEBHOOK_SECRET:-whsec_aiopen_r2_test}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-helium}
     depends_on:
       postgres:
         condition: service_healthy
@@ -71,4 +57,4 @@ services:
 
 volumes:
   pg_data:
-  redis_data:
+  redis_data:

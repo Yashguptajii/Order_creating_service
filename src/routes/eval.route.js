@@ -11,4 +11,4 @@ router.post('/actors', validate(evalActorSchema), asyncHandler(async (req, res) 
     res.status(201).json(result)
 }));
 
-module.exports = router
+module.exports = router
