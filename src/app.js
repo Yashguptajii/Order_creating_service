@@ -25,6 +25,16 @@ app.use('/api/payments', paymentRoutes);
 
 app.use(express.json({ limit: '1mb' }));
 
+// Root info route
+app.get('/', (req, res) => {
+  res.status(200).json({
+    service: 'Tomato Live API',
+    status: 'ok',
+    docs: '/docs',
+    health: '/health',
+  });
+});
+
 // Health check
 app.get('/health', async (req, res, next) => {
   try {
@@ -114,4 +124,4 @@ app.use((err, req, res, next) => {
   });
 });
 
-module.exports = app;
+module.exports = app;
