@@ -7,6 +7,6 @@ const evalActorSchema=z.object({
         lat:z.number().min(-90).max(90),
         lng:z.number().min(-180).max(180),
     }),
-    rider_capacity:z.number().int().min(1).max(10).default(10),
+    rider_capacity:z.number().int().min(1).max(10).default(2),
 });
 module.exports={evalActorSchema}

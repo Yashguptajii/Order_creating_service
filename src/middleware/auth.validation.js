@@ -154,4 +154,4 @@ module.exports = {
   authenticate,
   authorize,
   invalidateUserAuthCache,
-};
+};

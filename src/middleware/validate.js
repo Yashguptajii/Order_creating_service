@@ -5,6 +5,7 @@ function validate(schema) {
     if (!result.success) {
       return res.status(400).json({
         success: false,
+        code: 'VALIDATION_ERROR',
         message: 'Validation failed',
         errors: result.error.issues.map((issue) => ({
           field: issue.path.join('.'),
